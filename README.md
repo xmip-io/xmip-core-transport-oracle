@@ -2,7 +2,7 @@
 
 Oracle Database transport: one row of a query is one Stream, a send is one
 INSERT. A technology of
-[xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+[xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 Oracle is a transport here and nothing more: no Storage server speaks it, and
 nothing of it is in the foundation (the owner, 2026-10-14).
 
@@ -62,7 +62,7 @@ after a receive that found nothing, the runtime waits its poll interval.
 ## Acknowledgement
 
 `accept` is every SQL technology's (`transport::sql::accept`):
-[xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport)'s
+[xmip-core-transport](https://github.com/xmip-io/xmip-core-transport)'s
 README. On Oracle it is a statement — `DELETE FROM inbox WHERE id = :1`, an
 `UPDATE` of a status column — with the row's name in place of `:1`, written as
 Oracle's string literal; it runs on the session kept for the server and
@@ -97,4 +97,4 @@ not.
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

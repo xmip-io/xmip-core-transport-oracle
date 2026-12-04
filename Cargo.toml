@@ -3,7 +3,7 @@ name = "xmip-core-transport-oracle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-oracle"
+repository = "https://github.com/xmip-io/xmip-core-transport-oracle"
 description = "Oracle Database transport: one row of a query is one Stream, a send is one INSERT; TNS and the two-task layer's order against a listener, in the Oracle dialect of xmip-core-library-sql. A xmip-core-transport technology."
 publish.workspace = true
 
