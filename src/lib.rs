@@ -140,6 +140,7 @@ impl Wire for Oracle {
         server: &str,
         service: &str,
         login: &Login,
+        _presenting: Option<&transport::Presenting>,
         timeout: Option<Duration>,
     ) -> Result<Client> {
         let connect = format!("(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME={service})))");

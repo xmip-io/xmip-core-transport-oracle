@@ -72,7 +72,9 @@ A Send Location inserts on a session logged in once per server and service and
 kept (`transport::Pool`), and commits each insert. A Receive Location runs its
 query on a session kept the same way, replaced where the listener closed it.
 The login is the transport capability's `Login`; the password is the secret the
-Location names, never a setting.
+Location names, never a setting, or a Party's `password` identity's, for the user
+its value names (ADR-0019, clause 3, amendments 2026-12-03 and 2026-12-04; `Configured::FRAMES`,
+its wire's through `transport::sql`, as every SQL technology's).
 
 ## The declaration
 
