@@ -178,13 +178,20 @@ fn packet_with_flag(flag: u16, payload: &[u8]) -> Packet {
 }
 
 /// [`data`] written onto the end of `out`, with no packet of its own: what
-/// a message cut into packets is sent as.
+/// a message cut into packets is sent as. The payload is `parts`, one after
+/// another, so a message's own prefix and body go in as they lie.
 ///
 /// # Errors
 /// Where the payload is more than one packet's two-byte length counts.
-pub fn append_data(out: &mut Vec<u8>, payload: &[u8]) -> Result<()> {
-    header(out, DATA, payload.len().saturating_add(2))?;
-    out.u16_be(DATA_FLAG).bytes(payload);
+pub fn append_data(out: &mut Vec<u8>, parts: &[&[u8]]) -> Result<()> {
+    let payload = parts
+        .iter()
+        .fold(0usize, |whole, part| whole.saturating_add(part.len()));
+    header(out, DATA, payload.saturating_add(2))?;
+    out.u16_be(DATA_FLAG);
+    for part in parts {
+        out.bytes(part);
+    }
     Ok(())
 }
 

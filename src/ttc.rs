@@ -245,9 +245,13 @@ impl Message {
 /// What one data packet carries of a message: the largest packet less its
 /// header and its data flag.
 const CHUNK: usize = tns::MAX_PACKET - 10;
+/// What the first data packet carries of a message's body: a packet's
+/// worth less the four-byte length and the tag ahead of the body.
+const FIRST: usize = CHUNK - 5;
 
 /// Write `message` as data packets: its length in four bytes, then its
-/// tag and body, cut where a packet is full, all written at once.
+/// tag and body, cut where a packet is full, all written at once. The body
+/// is cut as it lies, into the packets and nowhere else first.
 ///
 /// # Errors
 /// Where the message is over what Xmip reads in one message
@@ -256,14 +260,20 @@ pub fn write_message(writer: &mut impl Write, message: &Message) -> Result<()> {
     // The two-task payload: the tag, then the body.
     let carried = message.body.len().saturating_add(1);
     ceiling::within(carried, net::MAX_BODY, "Xmip reads in one message")?;
-    let length = fitting(carried, "a message more than its four-byte length counts")?;
-    let mut framed = Vec::with_capacity(carried.saturating_add(4));
-    framed.u32_be(length).byte(message.tag).bytes(&message.body);
+    let length: u32 = fitting(carried, "a message more than its four-byte length counts")?;
+    let [a, b, c, d] = length.to_be_bytes();
+    let prefix = [a, b, c, d, message.tag];
+    let framed = carried.saturating_add(4);
     // Each packet's ten bytes of header and data flag beside the message.
-    let headers = (framed.len() / CHUNK).saturating_add(1).saturating_mul(10);
-    let mut wire = Vec::with_capacity(framed.len().saturating_add(headers));
-    for chunk in framed.chunks(CHUNK) {
-        tns::append_data(&mut wire, chunk)?;
+    let headers = (framed / CHUNK).saturating_add(1).saturating_mul(10);
+    let mut wire = Vec::with_capacity(framed.saturating_add(headers));
+    let (first, rest) = message
+        .body
+        .split_at_checked(FIRST)
+        .unwrap_or((message.body.as_slice(), &[]));
+    tns::append_data(&mut wire, &[prefix.as_slice(), first])?;
+    for chunk in rest.chunks(CHUNK) {
+        tns::append_data(&mut wire, &[chunk])?;
     }
     writer
         .write_all(&wire)
