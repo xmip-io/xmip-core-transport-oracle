@@ -201,25 +201,24 @@ mod tests {
 
     #[test]
     fn oracle_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(OracleTransport::SETTINGS.problems(), Vec::<String>::new());
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
-        let given = [
-            text("service", "ORDERS"),
-            text("user", "xmip"),
-            text("query", "SELECT id, body FROM outbox"),
-            text("timeout", "2s"),
+        use xcore::settings::given;
+        OracleTransport::SETTINGS.assert_sound();
+        let receiving = [
+            given("service", "ORDERS"),
+            given("user", "xmip"),
+            given("query", "SELECT id, body FROM outbox"),
+            given("timeout", "2s"),
         ];
-        let built = OracleTransport::open("db:1521", Applies::Receive, &given).expect("built");
+        let built = OracleTransport::open("db:1521", Applies::Receive, &receiving).expect("built");
         assert_eq!(built.server(), "db:1521");
         assert_eq!(built.database(), "ORDERS");
         assert_eq!(built.query(), "SELECT id, body FROM outbox");
         assert_eq!(built.timeout(), Some(secs(2)));
         assert_eq!(built.column(), Column::Binary, "bytes unless declared");
         let texts = [
-            text("service", "ORDERS"),
-            text("user", "xmip"),
-            text("column", "text"),
+            given("service", "ORDERS"),
+            given("user", "xmip"),
+            given("column", "text"),
         ];
         let built = OracleTransport::open("db:1521", Applies::Send, &texts).expect("text");
         assert_eq!(
@@ -227,7 +226,7 @@ mod tests {
             Column::Text(Form::Utf8),
             "utf-8 unless named"
         );
-        let Err(refused) = OracleTransport::open("db:1521", Applies::Send, &given[..3]) else {
+        let Err(refused) = OracleTransport::open("db:1521", Applies::Send, &receiving[..3]) else {
             panic!("query is a receive setting");
         };
         assert!(refused.message.contains("\"query\""), "{}", refused.message);
