@@ -12,6 +12,7 @@
 
 use std::io::{Read, Write};
 
+use codec::writer::ByteWriter;
 use transport::error::{Result, TransportError, classify, protocol_error};
 
 /// `NSPTCN`, a connect.
@@ -42,26 +43,34 @@ pub struct Packet {
 
 impl Packet {
     /// The bytes of this packet, header and body.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let length = u16::try_from(self.body.len() + 8).unwrap_or(u16::MAX);
-        let mut out = Vec::with_capacity(self.body.len() + 8);
-        out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(&[0, 0]);
-        out.push(self.kind);
-        out.push(0);
-        out.extend_from_slice(&[0, 0]);
-        out.extend_from_slice(&self.body);
-        out
+    ///
+    /// # Errors
+    /// Where the body is more than the header's two-byte length counts.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let length = u16::try_from(self.body.len() + 8).map_err(|_| {
+            TransportError::permanent(format!(
+                "a TNS packet body of {} bytes, more than its two-byte length counts",
+                self.body.len()
+            ))
+        })?;
+        let mut out = Vec::with_capacity(usize::from(length));
+        out.u16_be(length)
+            .u16_be(0)
+            .byte(self.kind)
+            .byte(0)
+            .u16_be(0)
+            .bytes(&self.body);
+        Ok(out)
     }
 
     /// Write this packet and flush.
     ///
     /// # Errors
-    /// Where the connection broke.
+    /// Where the body is more than one packet counts, or the connection
+    /// broke.
     pub fn write(&self, writer: &mut impl Write) -> Result<()> {
         writer
-            .write_all(&self.to_bytes())
+            .write_all(&self.to_bytes()?)
             .and_then(|()| writer.flush())
             .map_err(|e| classify("writing a packet", &e))
     }
@@ -76,7 +85,7 @@ impl Packet {
         let Some(head) = net::read::header::<8>(reader, "a packet header")? else {
             return Ok(None);
         };
-        let length = u16::from_be_bytes([head[0], head[1]]) as usize;
+        let length = usize::from(u16::from_be_bytes([head[0], head[1]]));
         if !(8..=MAX_PACKET).contains(&length) {
             return Err(protocol_error(format!("a TNS packet of {length} bytes")));
         }
@@ -116,10 +125,14 @@ pub fn connect(connect_string: &str) -> Packet {
 /// # Errors
 /// Where the packet is not a connect, or is too short to carry a version.
 pub fn read_connect(packet: &Packet) -> Result<String> {
-    if packet.kind != CONNECT || packet.body.len() < 2 {
+    let Some((_version, connect_string)) = packet
+        .body
+        .split_first_chunk::<2>()
+        .filter(|_| packet.kind == CONNECT)
+    else {
         return Err(protocol_error("not a connect packet"));
-    }
-    Ok(String::from_utf8_lossy(&packet.body[2..]).into_owned())
+    };
+    Ok(String::from_utf8_lossy(connect_string).into_owned())
 }
 
 /// An accept packet: the version agreed.
@@ -165,11 +178,14 @@ fn packet_with_flag(flag: u16, payload: &[u8]) -> Packet {
 /// # Errors
 /// Where the packet is not a data packet or is too short for its flag.
 pub fn read_data(packet: &Packet) -> Result<(u16, &[u8])> {
-    if packet.kind != DATA || packet.body.len() < 2 {
+    let Some((flag, payload)) = packet
+        .body
+        .split_first_chunk::<2>()
+        .filter(|_| packet.kind == DATA)
+    else {
         return Err(protocol_error("not a data packet"));
-    }
-    let flag = u16::from_be_bytes([packet.body[0], packet.body[1]]);
-    Ok((flag, &packet.body[2..]))
+    };
+    Ok((u16::from_be_bytes(*flag), payload))
 }
 
 /// The refusal a refuse packet or an unexpected type is, as an error.
@@ -224,5 +240,7 @@ mod tests {
         let mut over = 9000u16.to_be_bytes().to_vec();
         over.extend_from_slice(&[0, 0, DATA, 0, 0, 0]);
         assert!(Packet::read(&mut &over[..]).is_err(), "over the maximum");
+        let unframed = refuse(&"x".repeat(usize::from(u16::MAX)));
+        assert!(unframed.write(&mut Vec::new()).is_err(), "over two bytes");
     }
 }

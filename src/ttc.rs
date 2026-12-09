@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::ceiling;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, TransportError, classify, protocol_error};
 
 use crate::tns;
 
@@ -97,7 +97,8 @@ pub trait Ttc<'a> {
 
 impl<'a> Ttc<'a> for Cursor<'a> {
     fn count(&mut self) -> Result<usize> {
-        Ok(self.u32_be()? as usize)
+        usize::try_from(self.u32_be()?)
+            .map_err(|_| protocol_error("a TTC count past what this machine addresses"))
     }
 
     fn counted(&mut self) -> Result<&'a [u8]> {
@@ -222,8 +223,7 @@ impl Message {
     #[must_use]
     fn to_payload(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.body.len() + 1);
-        out.push(self.tag);
-        out.extend_from_slice(&self.body);
+        out.byte(self.tag).bytes(&self.body);
         out
     }
 
@@ -261,12 +261,14 @@ const CHUNK: usize = tns::MAX_PACKET - 10;
 pub fn write_message(writer: &mut impl Write, message: &Message) -> Result<()> {
     let payload = message.to_payload();
     ceiling::within(payload.len(), net::MAX_BODY, "Xmip reads in one message")?;
-    let length = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-    let mut framed = length.to_be_bytes().to_vec();
-    framed.extend_from_slice(&payload);
+    let length = u32::try_from(payload.len()).map_err(|_| {
+        TransportError::permanent("a message more than its four-byte length counts")
+    })?;
+    let mut framed = Vec::with_capacity(payload.len() + 4);
+    framed.u32_be(length).bytes(&payload);
     let mut wire = Vec::with_capacity(framed.len() + framed.len() / CHUNK * 10 + 10);
     for chunk in framed.chunks(CHUNK) {
-        wire.extend_from_slice(&tns::data(chunk).to_bytes());
+        wire.extend_from_slice(&tns::data(chunk).to_bytes()?);
     }
     writer
         .write_all(&wire)
@@ -292,7 +294,8 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>> {
     let (length, first) = first
         .split_first_chunk::<4>()
         .ok_or_else(|| protocol_error("a message shorter than its length"))?;
-    let length = u32::from_be_bytes(*length) as usize;
+    let length = usize::try_from(u32::from_be_bytes(*length))
+        .map_err(|_| protocol_error("a message length past what this machine addresses"))?;
     ceiling::within(length, net::MAX_BODY, "Xmip reads in one message")?;
     let mut payload = Vec::with_capacity(length);
     payload.extend_from_slice(first);

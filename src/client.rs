@@ -31,6 +31,7 @@ const BANNER: &str = "xmip-thin";
 
 /// One logged-in session, kept between statements while the listener
 /// keeps it open.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -152,6 +153,8 @@ impl Client {
     /// Where the server had already gone.
     pub fn close(mut self) -> Result<()> {
         ttc::write_message(&mut self.writer, &Message::bare(tag::LOGOFF))?;
+        // The goodbye after the logoff: a server that hung up on the logoff
+        // is gone as asked.
         tns::data_eof().write(&mut self.writer).or(Ok(()))
     }
 

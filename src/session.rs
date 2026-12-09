@@ -24,7 +24,7 @@ use crate::tns;
 use crate::ttc::{self, Message, Ttc, TtcWrite, tag, verifier};
 
 /// The number Oracle answers a refused login with (`ORA-01017`).
-const INVALID_CREDENTIAL: u32 = 1017;
+const LOGON_DENIED: u32 = 1017;
 /// The number it answers a statement it will not run (`ORA-00900`).
 const INVALID_STATEMENT: u32 = 900;
 /// What the far end names itself in the protocol exchange.
@@ -65,6 +65,7 @@ pub enum Answer {
     },
 }
 
+/// One client's connection at the far end, logged in.
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -75,6 +76,22 @@ pub struct Session {
     columns: Vec<String>,
     rows: Rows<String>,
     answering: Option<Answering<Answer>>,
+}
+
+/// The closure that answers statements has no form to show.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("reader", &self.reader)
+            .field("writer", &self.writer)
+            .field("peer", &self.peer)
+            .field("user", &self.user)
+            .field("service", &self.service)
+            .field("column", &self.column)
+            .field("columns", &self.columns)
+            .field("rows", &self.rows)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -117,7 +134,7 @@ impl Session {
         self.service = service_name(&tns::read_connect(&connect)?);
         tns::accept().write(&mut self.writer)?;
         let protocol = self.expect(tag::PROTOCOL)?;
-        let _ = protocol.cursor().string()?;
+        let _client_banner = protocol.cursor().string()?;
         let mut answer = Vec::new();
         answer.string(SERVER_BANNER);
         self.send(tag::PROTOCOL, answer)?;
@@ -148,7 +165,7 @@ impl Session {
                 "invalid username/password for '{}'; logon denied",
                 self.user
             );
-            self.send_error(INVALID_CREDENTIAL, &message)?;
+            self.send_error(LOGON_DENIED, &message)?;
             return Err(TransportError::permanent(format!("ORA-01017: {message}")));
         }
         self.send(tag::AUTH_ACCEPTED, Vec::new())

@@ -425,11 +425,9 @@ mod tests {
             "committed, since the session is kept rather than logged off"
         );
         drop(session);
-        let wrong = accept_one(&far_end, &listener)
-            .err()
-            .expect("wrong password");
+        let wrong = accept_one(&far_end, &listener).expect_err("wrong password");
         assert!(wrong.message.contains("ORA-01017"), "{wrong}");
-        let nobody = accept_one(&far_end, &listener).err().expect("wrong user");
+        let nobody = accept_one(&far_end, &listener).expect_err("wrong user");
         assert!(nobody.message.contains("'nobody'"), "{nobody}");
         let (bad_target, refused, nobody) = sender.join().expect("thread").expect("sending");
         assert!(!bad_target.expect_err("not a column").retryable);
