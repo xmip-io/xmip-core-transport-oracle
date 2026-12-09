@@ -13,7 +13,7 @@
 use std::io::{Read, Write};
 
 use codec::writer::ByteWriter;
-use transport::error::{Result, TransportError, classify, protocol_error};
+use transport::error::{Result, TransportError, classify, fitting, protocol_error};
 
 /// `NSPTCN`, a connect.
 pub const CONNECT: u8 = 1;
@@ -105,15 +105,10 @@ impl Packet {
 /// # Errors
 /// Where the body is more than the header's two-byte length counts.
 fn header(out: &mut Vec<u8>, kind: u8, body: usize) -> Result<()> {
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, as the message does"
-    )]
-    let length = u16::try_from(body.saturating_add(8)).map_err(|_| {
-        TransportError::permanent(format!(
-            "a TNS packet body of {body} bytes, more than its two-byte length counts"
-        ))
-    })?;
+    let length = fitting(
+        body.saturating_add(8),
+        "a TNS packet longer than its two-byte length counts",
+    )?;
     out.u16_be(length).u16_be(0).byte(kind).byte(0).u16_be(0);
     Ok(())
 }

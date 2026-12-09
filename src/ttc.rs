@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use net::ceiling;
-use transport::error::{Result, TransportError, classify, protocol_error};
+use transport::error::{Result, classify, fitting, protocol_error};
 
 use crate::tns;
 
@@ -97,13 +97,10 @@ pub trait Ttc<'a> {
 
 impl<'a> Ttc<'a> for Cursor<'a> {
     fn count(&mut self) -> Result<usize> {
-        #[expect(
-            clippy::map_err_ignore,
-            reason = "a TryFromIntError says only that the number did not fit, as the message does"
-        )]
-        let count = usize::try_from(self.u32_be()?)
-            .map_err(|_| protocol_error("a TTC count past what this machine addresses"))?;
-        Ok(count)
+        fitting(
+            self.u32_be()?,
+            "a TTC count past what this machine addresses",
+        )
     }
 
     fn counted(&mut self) -> Result<&'a [u8]> {
@@ -259,13 +256,7 @@ pub fn write_message(writer: &mut impl Write, message: &Message) -> Result<()> {
     // The two-task payload: the tag, then the body.
     let carried = message.body.len().saturating_add(1);
     ceiling::within(carried, net::MAX_BODY, "Xmip reads in one message")?;
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, as the message does"
-    )]
-    let length = u32::try_from(carried).map_err(|_| {
-        TransportError::permanent("a message more than its four-byte length counts")
-    })?;
+    let length = fitting(carried, "a message more than its four-byte length counts")?;
     let mut framed = Vec::with_capacity(carried.saturating_add(4));
     framed.u32_be(length).byte(message.tag).bytes(&message.body);
     // Each packet's ten bytes of header and data flag beside the message.
@@ -298,12 +289,10 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>> {
     let (length, first) = first
         .split_first_chunk::<4>()
         .ok_or_else(|| protocol_error("a message shorter than its length"))?;
-    #[expect(
-        clippy::map_err_ignore,
-        reason = "a TryFromIntError says only that the number did not fit, as the message does"
-    )]
-    let length = usize::try_from(u32::from_be_bytes(*length))
-        .map_err(|_| protocol_error("a message length past what this machine addresses"))?;
+    let length: usize = fitting(
+        u32::from_be_bytes(*length),
+        "a message length past what this machine addresses",
+    )?;
     ceiling::within(length, net::MAX_BODY, "Xmip reads in one message")?;
     let mut payload = Vec::with_capacity(length);
     payload.extend_from_slice(first);

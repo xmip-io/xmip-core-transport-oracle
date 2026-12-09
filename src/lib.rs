@@ -198,10 +198,11 @@ mod tests {
     use codec::unicode::Form;
     use std::assert_matches;
     use transport::Configured;
+    use transport::arrived::first_failed;
     use transport::error::TransportError;
     use transport::payload::{edge_payloads, sized_payloads};
     use transport::sql::{Column, DEFAULT_QUERY};
-    use transport::{Arrived, Directions, Loopback, Transport};
+    use transport::{Directions, Loopback, Transport};
     use xcore::settings::Applies;
 
     fn secs(n: u64) -> Duration {
@@ -277,27 +278,6 @@ mod tests {
         assert!(refused.message.contains("utf-8"), "{refused}");
     }
 
-    /// The first of `arrived` read and failed, the rest taken.
-    fn verdicts(arrived: Vec<Arrived>) -> Result<Vec<Taken>> {
-        let mut taken = Vec::new();
-        for (index, one) in arrived.into_iter().enumerate() {
-            if !one.defers() {
-                return Err(protocol_error("a row that does not defer its verdict"));
-            }
-            if index > 0 {
-                taken.push(one.taken()?);
-                continue;
-            }
-            let (origin, mut body, acknowledgement) = one.into_parts();
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut body, &mut bytes)
-                .map_err(|error| transport::error::classify("reading a row", &error))?;
-            acknowledgement.acknowledge(transport::Verdict::Failed)?;
-            taken.push(Taken::new(origin, bytes));
-        }
-        Ok(taken)
-    }
-
     #[test]
     fn accept_consumes_an_accepted_row_and_a_refused_one_is_left_unreceived() {
         let far_end =
@@ -365,7 +345,7 @@ mod tests {
                 .with_password("secret")
                 .with_query("SELECT id, kind, RAWTOHEX(payload) FROM inbox ORDER BY id")
                 .timing_out_after(secs(2));
-            let binary = verdicts(near.receive()?)?;
+            let binary = first_failed(near.receive()?)?;
             let text = near.clone().holding(Column::Text(Form::Utf8)).receive()?;
             let refused = near.receive().map(|_| ());
             Ok::<_, TransportError>((binary, text.len(), refused))
