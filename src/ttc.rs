@@ -97,8 +97,13 @@ pub trait Ttc<'a> {
 
 impl<'a> Ttc<'a> for Cursor<'a> {
     fn count(&mut self) -> Result<usize> {
-        usize::try_from(self.u32_be()?)
-            .map_err(|_| protocol_error("a TTC count past what this machine addresses"))
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "a TryFromIntError says only that the number did not fit, as the message does"
+        )]
+        let count = usize::try_from(self.u32_be()?)
+            .map_err(|_| protocol_error("a TTC count past what this machine addresses"))?;
+        Ok(count)
     }
 
     fn counted(&mut self) -> Result<&'a [u8]> {
@@ -111,19 +116,19 @@ impl<'a> Ttc<'a> for Cursor<'a> {
     }
 
     fn integer(&mut self) -> Result<u32> {
-        let bytes: [u8; 4] = self
+        let bytes = self
             .counted()?
-            .try_into()
-            .map_err(|_| protocol_error("a TTC integer that is not four bytes"))?;
-        Ok(u32::from_be_bytes(bytes))
+            .as_array::<4>()
+            .ok_or_else(|| protocol_error("a TTC integer that is not four bytes"))?;
+        Ok(u32::from_be_bytes(*bytes))
     }
 
     fn long(&mut self) -> Result<u64> {
-        let bytes: [u8; 8] = self
+        let bytes = self
             .counted()?
-            .try_into()
-            .map_err(|_| protocol_error("a TTC long that is not eight bytes"))?;
-        Ok(u64::from_be_bytes(bytes))
+            .as_array::<8>()
+            .ok_or_else(|| protocol_error("a TTC long that is not eight bytes"))?;
+        Ok(u64::from_be_bytes(*bytes))
     }
 
     fn values(&mut self) -> Result<Vec<Vec<u8>>> {
@@ -188,15 +193,16 @@ impl TtcWrite for Vec<u8> {
 pub fn verifier(challenge: &[u8; 16], password: &[u8]) -> [u8; 16] {
     let mut state = *challenge;
     // Three passes fold the password into the challenge, each byte turned
-    // by its neighbor so a one-byte change spreads across the block.
+    // by its neighbor so a one-byte change spreads across the block: the
+    // first by the last, each after it by the one just turned. The password
+    // repeats along the block; an empty one leaves the pass's own number.
     for pass in 0u8..3 {
-        for i in 0..16 {
-            let key = password
-                .get(i % password.len().max(1))
-                .copied()
-                .unwrap_or(pass);
-            let prior = state[(i + 15) % 16];
-            state[i] = state[i].wrapping_add(key ^ pass).rotate_left(3) ^ prior;
+        let mut keys = password.iter().copied().cycle();
+        let mut prior = state[15];
+        for byte in &mut state {
+            let key = keys.next().unwrap_or(pass);
+            *byte = byte.wrapping_add(key ^ pass).rotate_left(3) ^ prior;
+            prior = *byte;
         }
     }
     state
@@ -219,26 +225,17 @@ impl Message {
         }
     }
 
-    /// The two-task payload: the tag, then the body.
-    #[must_use]
-    fn to_payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.body.len() + 1);
-        out.byte(self.tag).bytes(&self.body);
-        out
-    }
-
-    /// The message a two-task payload carries.
+    /// The message a two-task payload carries, its body the payload's own
+    /// bytes moved down over the tag: no second buffer.
     ///
     /// # Errors
     /// Where the payload is empty.
-    fn from_payload(payload: &[u8]) -> Result<Self> {
-        let (tag, body) = payload
-            .split_first()
-            .ok_or_else(|| protocol_error("an empty two-task payload"))?;
-        Ok(Self {
-            tag: *tag,
-            body: body.to_vec(),
-        })
+    fn from_payload(mut payload: Vec<u8>) -> Result<Self> {
+        if payload.is_empty() {
+            return Err(protocol_error("an empty two-task payload"));
+        }
+        let tag = payload.remove(0);
+        Ok(Self { tag, body: payload })
     }
 
     /// A cursor over this message's body.
@@ -259,16 +256,23 @@ const CHUNK: usize = tns::MAX_PACKET - 10;
 /// Where the message is over what Xmip reads in one message
 /// (`net::MAX_BODY`), or the connection broke.
 pub fn write_message(writer: &mut impl Write, message: &Message) -> Result<()> {
-    let payload = message.to_payload();
-    ceiling::within(payload.len(), net::MAX_BODY, "Xmip reads in one message")?;
-    let length = u32::try_from(payload.len()).map_err(|_| {
+    // The two-task payload: the tag, then the body.
+    let carried = message.body.len().saturating_add(1);
+    ceiling::within(carried, net::MAX_BODY, "Xmip reads in one message")?;
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the number did not fit, as the message does"
+    )]
+    let length = u32::try_from(carried).map_err(|_| {
         TransportError::permanent("a message more than its four-byte length counts")
     })?;
-    let mut framed = Vec::with_capacity(payload.len() + 4);
-    framed.u32_be(length).bytes(&payload);
-    let mut wire = Vec::with_capacity(framed.len() + framed.len() / CHUNK * 10 + 10);
+    let mut framed = Vec::with_capacity(carried.saturating_add(4));
+    framed.u32_be(length).byte(message.tag).bytes(&message.body);
+    // Each packet's ten bytes of header and data flag beside the message.
+    let headers = (framed.len() / CHUNK).saturating_add(1).saturating_mul(10);
+    let mut wire = Vec::with_capacity(framed.len().saturating_add(headers));
     for chunk in framed.chunks(CHUNK) {
-        wire.extend_from_slice(&tns::data(chunk).to_bytes()?);
+        tns::append_data(&mut wire, chunk)?;
     }
     writer
         .write_all(&wire)
@@ -294,6 +298,10 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>> {
     let (length, first) = first
         .split_first_chunk::<4>()
         .ok_or_else(|| protocol_error("a message shorter than its length"))?;
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the number did not fit, as the message does"
+    )]
     let length = usize::try_from(u32::from_be_bytes(*length))
         .map_err(|_| protocol_error("a message length past what this machine addresses"))?;
     ceiling::within(length, net::MAX_BODY, "Xmip reads in one message")?;
@@ -306,7 +314,7 @@ pub fn read_message(reader: &mut impl Read) -> Result<Option<Message>> {
     if payload.len() != length {
         return Err(protocol_error("a message longer than its length"));
     }
-    Message::from_payload(&payload).map(Some)
+    Message::from_payload(payload).map(Some)
 }
 
 /// Read one TTC message, which must be there.
@@ -320,6 +328,14 @@ pub fn expect_message(reader: &mut impl Read) -> Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
+
+    /// The two-task payload `write_message` frames: the tag, then the body.
+    fn payload(message: &Message) -> Vec<u8> {
+        let mut out = Vec::with_capacity(message.body.len().saturating_add(1));
+        out.byte(message.tag).bytes(&message.body);
+        out
+    }
 
     #[test]
     fn a_message_carries_its_tag_and_its_counted_fields() {
@@ -329,13 +345,13 @@ mod tests {
             tag: tag::EXECUTE,
             body,
         };
-        let read = Message::from_payload(&message.to_payload()).expect("message");
+        let read = Message::from_payload(payload(&message)).expect("message");
         assert_eq!(read, message);
         let mut reader = read.cursor();
         assert_eq!(reader.string().expect("service"), "orders");
         assert_eq!(reader.counted().expect("bind"), &[0, 0xff]);
-        assert!(Message::from_payload(&[]).is_err());
-        assert_eq!(Message::bare(tag::LOGOFF).to_payload(), [tag::LOGOFF]);
+        assert_matches!(Message::from_payload(Vec::new()), Err(_));
+        assert_eq!(payload(&Message::bare(tag::LOGOFF)), [tag::LOGOFF]);
     }
 
     #[test]
@@ -362,11 +378,12 @@ mod tests {
             .expect_err("cut short");
         assert!(!error.retryable);
         assert!(error.message.contains("runs past"), "{error}");
-        assert!(
-            Cursor::new(&[0, 0, 0, 1, 7]).integer().is_err(),
+        assert_matches!(
+            Cursor::new(&[0, 0, 0, 1, 7]).integer(),
+            Err(_),
             "not four bytes"
         );
-        assert!(Cursor::new(&[]).byte().is_err());
+        assert_matches!(Cursor::new(&[]).byte(), Err(_));
     }
 
     #[test]

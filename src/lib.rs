@@ -1,4 +1,7 @@
 #![forbid(unsafe_code)]
+// A wire parser: what a Party sends is read with checked arithmetic and
+// checked indexing (learn-rust-design.md rule 13).
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that arrive as rows. One row is one Stream: the last column of
 //! a configured query is what Xmip carries, the first column is where it
@@ -50,10 +53,11 @@
 //! `accept` is left out a row's verdict tells the database nothing: every
 //! row is read again unless the query keeps it from that.
 //!
-//! The origin URI carries what the row knew: `oracle://server/service
-//! ?row=41`. A send target is `oracle://host:1521/<service>/<table>
-//! /<column>`, `host:1521/<service>/<table>/<column>`, or
-//! `<table>/<column>` on the configured server and service.
+//! The origin URI carries what the row knew:
+//! `oracle://server/service?row=41`. A send target is
+//! `oracle://host:1521/<service>/<table>/<column>`,
+//! `host:1521/<service>/<table>/<column>`, or `<table>/<column>` on the
+//! configured server and service.
 //!
 //! **The transport is every SQL technology's**, `transport::sql`'s
 //! `SqlTransport` over this crate's [`Oracle`] wire (2026-11-13): the
@@ -253,7 +257,7 @@ mod tests {
     fn the_loopback_returns_the_edge_and_sized_payloads_whole() {
         let pair = OracleTransport::loopback();
         for (name, payload) in edge_payloads().into_iter().chain(sized_payloads()) {
-            assert!(pair.refuses(&payload).is_none(), "{name}");
+            assert_matches!(pair.refuses(&payload), None, "{name}");
             let arrived = pair.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
@@ -272,14 +276,17 @@ mod tests {
     fn verdicts(arrived: Vec<Arrived>) -> Result<Vec<Taken>> {
         let mut taken = Vec::new();
         for (index, one) in arrived.into_iter().enumerate() {
-            assert!(one.defers());
+            if !one.defers() {
+                return Err(protocol_error("a row that does not defer its verdict"));
+            }
             if index > 0 {
                 taken.push(one.taken()?);
                 continue;
             }
             let (origin, mut body, acknowledgement) = one.into_parts();
             let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut body, &mut bytes).expect("reading");
+            std::io::Read::read_to_end(&mut body, &mut bytes)
+                .map_err(|error| transport::error::classify("reading a row", &error))?;
             acknowledgement.acknowledge(transport::Verdict::Failed)?;
             taken.push(Taken::new(origin, bytes));
         }

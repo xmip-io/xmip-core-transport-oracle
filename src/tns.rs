@@ -47,19 +47,9 @@ impl Packet {
     /// # Errors
     /// Where the body is more than the header's two-byte length counts.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let length = u16::try_from(self.body.len() + 8).map_err(|_| {
-            TransportError::permanent(format!(
-                "a TNS packet body of {} bytes, more than its two-byte length counts",
-                self.body.len()
-            ))
-        })?;
-        let mut out = Vec::with_capacity(usize::from(length));
-        out.u16_be(length)
-            .u16_be(0)
-            .byte(self.kind)
-            .byte(0)
-            .u16_be(0)
-            .bytes(&self.body);
+        let mut out = Vec::with_capacity(self.body.len().saturating_add(8));
+        header(&mut out, self.kind, self.body.len())?;
+        out.bytes(&self.body);
         Ok(out)
     }
 
@@ -86,10 +76,11 @@ impl Packet {
             return Ok(None);
         };
         let length = usize::from(u16::from_be_bytes([head[0], head[1]]));
-        if !(8..=MAX_PACKET).contains(&length) {
-            return Err(protocol_error(format!("a TNS packet of {length} bytes")));
-        }
-        let mut body = vec![0u8; length - 8];
+        let carried = length
+            .checked_sub(8)
+            .filter(|_| length <= MAX_PACKET)
+            .ok_or_else(|| protocol_error(format!("a TNS packet of {length} bytes")))?;
+        let mut body = vec![0u8; carried];
         reader
             .read_exact(&mut body)
             .map_err(|e| classify("reading a packet body", &e))?;
@@ -108,12 +99,31 @@ impl Packet {
     }
 }
 
+/// Append the eight-byte header of a packet of `kind` whose body is `body`
+/// bytes long.
+///
+/// # Errors
+/// Where the body is more than the header's two-byte length counts.
+fn header(out: &mut Vec<u8>, kind: u8, body: usize) -> Result<()> {
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a TryFromIntError says only that the number did not fit, as the message does"
+    )]
+    let length = u16::try_from(body.saturating_add(8)).map_err(|_| {
+        TransportError::permanent(format!(
+            "a TNS packet body of {body} bytes, more than its two-byte length counts"
+        ))
+    })?;
+    out.u16_be(length).u16_be(0).byte(kind).byte(0).u16_be(0);
+    Ok(())
+}
+
 /// A connect packet carrying the connect string — the service a session
 /// asks for.
 #[must_use]
 pub fn connect(connect_string: &str) -> Packet {
-    let mut body = VERSION.to_be_bytes().to_vec();
-    body.extend_from_slice(connect_string.as_bytes());
+    let mut body = Vec::with_capacity(connect_string.len().saturating_add(2));
+    body.u16_be(VERSION).bytes(connect_string.as_bytes());
     Packet {
         kind: CONNECT,
         body,
@@ -167,9 +177,20 @@ pub fn data_eof() -> Packet {
 }
 
 fn packet_with_flag(flag: u16, payload: &[u8]) -> Packet {
-    let mut body = flag.to_be_bytes().to_vec();
-    body.extend_from_slice(payload);
+    let mut body = Vec::with_capacity(payload.len().saturating_add(2));
+    body.u16_be(flag).bytes(payload);
     Packet { kind: DATA, body }
+}
+
+/// [`data`] written onto the end of `out`, with no packet of its own: what
+/// a message cut into packets is sent as.
+///
+/// # Errors
+/// Where the payload is more than one packet's two-byte length counts.
+pub fn append_data(out: &mut Vec<u8>, payload: &[u8]) -> Result<()> {
+    header(out, DATA, payload.len().saturating_add(2))?;
+    out.u16_be(DATA_FLAG).bytes(payload);
+    Ok(())
 }
 
 /// The two-task payload a data packet carries, and its data flag; the
@@ -205,6 +226,7 @@ pub fn refused(packet: &Packet) -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_connect_and_its_accept_read_back_over_a_wire() {
@@ -239,8 +261,8 @@ mod tests {
         assert!(refused(&accept()).message.contains("type 2"));
         let mut over = 9000u16.to_be_bytes().to_vec();
         over.extend_from_slice(&[0, 0, DATA, 0, 0, 0]);
-        assert!(Packet::read(&mut &over[..]).is_err(), "over the maximum");
+        assert_matches!(Packet::read(&mut &over[..]), Err(_), "over the maximum");
         let unframed = refuse(&"x".repeat(usize::from(u16::MAX)));
-        assert!(unframed.write(&mut Vec::new()).is_err(), "over two bytes");
+        assert_matches!(unframed.write(&mut Vec::new()), Err(_), "over two bytes");
     }
 }

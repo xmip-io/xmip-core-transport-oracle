@@ -236,8 +236,7 @@ impl Session {
                 message.tag
             )));
         }
-        let sql = message.cursor().string()?;
-        let (answer, event) = self.answer(&sql);
+        let (answer, event) = self.answer(message.cursor().string()?);
         self.write_answer(&answer)?;
         Ok(Some(event))
     }
@@ -254,24 +253,25 @@ impl Session {
         Ok(events)
     }
 
-    fn answer(&mut self, sql: &str) -> (Answer, Event) {
-        if let Some(answer) = self.answering.as_mut().and_then(|f| f(sql)) {
-            return (answer, Event::Executed(sql.to_string()));
+    /// The answer to `sql`, and what the client did, which keeps it.
+    fn answer(&mut self, sql: String) -> (Answer, Event) {
+        if let Some(answer) = self.answering.as_mut().and_then(|f| f(&sql)) {
+            return (answer, Event::Executed(sql));
         }
-        let inserted = match Verb::of_statement(sql) {
+        let inserted = match Verb::of_statement(&sql) {
             Some(Verb::Select) => {
                 let rows = Answer::Rows {
                     columns: self.columns.clone(),
                     rows: self.rows.clone(),
                 };
-                return (rows, Event::Selected(sql.to_string()));
+                return (rows, Event::Selected(sql));
             }
             // What a client that keeps its session commits with, where a
             // logoff would have committed.
             Some(Verb::Commit) => {
-                return (Answer::Complete(0), Event::Executed(sql.to_string()));
+                return (Answer::Complete(0), Event::Executed(sql));
             }
-            Some(Verb::Insert) => ORACLE.parse_insert_literal(sql),
+            Some(Verb::Insert) => ORACLE.parse_insert_literal(&sql),
             _ => None,
         };
         let Some((table, column, value)) = inserted else {
@@ -280,7 +280,7 @@ impl Session {
                 message: "only SELECT, INSERT INTO t (c) VALUES (...) and COMMIT are served here"
                     .to_string(),
             };
-            return (refused, Event::Executed(sql.to_string()));
+            return (refused, Event::Executed(sql));
         };
         let origin = format!("oracle://{}/{}/{table}/{column}", self.peer, self.service);
         let stored = self.column.stored(value);
