@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use sql::{ORACLE, Verb};
 use transport::error::{Result, TransportError, protocol_error};
-use transport::sql::{Answering, Column, Inserted, Rows, next_insert, table};
+use transport::sql::{Answering, Column, Event, Rows, next_insert, table};
 use transport::{Login, Taken, socket};
 
 use crate::tns;
@@ -30,39 +30,16 @@ const INVALID_STATEMENT: u32 = 900;
 /// What the far end names itself in the protocol exchange.
 pub const SERVER_BANNER: &str = "Oracle Database (xmip)";
 
-/// What the client did, as [`Session::next_event`] reports it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// The client ran a SELECT; here it is.
-    Selected(String),
-    /// The client inserted one value; here is the Stream.
-    Inserted(Taken),
-    /// The client ran something else; here it is.
-    Executed(String),
-}
+/// How a statement is answered: rows, done, or refused as Oracle refuses
+/// one.
+pub type Answer = transport::sql::Answer<Refused>;
 
-impl Inserted for Event {
-    fn inserted(self) -> Option<Taken> {
-        match self {
-            Self::Inserted(arrived) => Some(arrived),
-            Self::Selected(_) | Self::Executed(_) => None,
-        }
-    }
-}
-
-/// How a statement is answered.
+/// A statement refused: Oracle's error number, `ORA-` and five digits,
+/// and its message.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Answer {
-    Rows {
-        columns: Vec<String>,
-        rows: Vec<Vec<Option<String>>>,
-    },
-    /// Done, this many rows touched.
-    Complete(u64),
-    Error {
-        code: u32,
-        message: String,
-    },
+pub struct Refused {
+    pub code: u32,
+    pub message: String,
 }
 
 /// One client's connection at the far end, logged in.
@@ -275,11 +252,11 @@ impl Session {
             _ => None,
         };
         let Some((table, column, value)) = inserted else {
-            let refused = Answer::Error {
+            let refused = Answer::Error(Refused {
                 code: INVALID_STATEMENT,
                 message: "only SELECT, INSERT INTO t (c) VALUES (...) and COMMIT are served here"
                     .to_string(),
-            };
+            });
             return (refused, Event::Executed(sql));
         };
         let origin = format!("oracle://{}/{}/{table}/{column}", self.peer, self.service);
@@ -310,7 +287,7 @@ impl Session {
                 self.send_status(rows.len() as u64)
             }
             Answer::Complete(rows) => self.send_status(*rows),
-            Answer::Error { code, message } => self.send_error(*code, message),
+            Answer::Error(Refused { code, message }) => self.send_error(*code, message),
         }
     }
 

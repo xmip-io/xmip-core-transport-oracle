@@ -91,11 +91,13 @@ use std::time::Duration;
 #[cfg(feature = "default")]
 pub use client::{Client, QueryResult, oracle_error};
 #[cfg(feature = "default")]
-pub use session::{Answer, Event, Session};
+pub use session::{Answer, Refused, Session};
 #[cfg(feature = "default")]
 use sql::{Dialect, ORACLE};
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
+#[cfg(feature = "default")]
+pub use transport::sql::Event;
 #[cfg(feature = "default")]
 use transport::sql::{Probe, Rows, SqlTransport, Wire};
 #[cfg(feature = "default")]
@@ -532,9 +534,11 @@ mod tests {
         let session = accept_one(&far_end, &listener)
             .expect("accepting")
             .answering(|sql| {
-                sql.starts_with("SELECT").then(|| Answer::Error {
-                    code: 942,
-                    message: "table or view does not exist".into(),
+                sql.starts_with("SELECT").then(|| {
+                    Answer::Error(Refused {
+                        code: 942,
+                        message: "table or view does not exist".into(),
+                    })
                 })
             });
         assert_eq!(session.serve().expect("served").len(), 1);
