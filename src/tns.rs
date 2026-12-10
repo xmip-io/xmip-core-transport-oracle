@@ -12,7 +12,8 @@
 
 use std::io::{Read, Write};
 
-use transport::error::{Result, TransportError, classify, protocol_error};
+use codec::writer::ByteWriter;
+use transport::error::{Result, TransportError, classify, fitting, protocol_error};
 
 /// `NSPTCN`, a connect.
 pub const CONNECT: u8 = 1;
@@ -42,26 +43,24 @@ pub struct Packet {
 
 impl Packet {
     /// The bytes of this packet, header and body.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let length = u16::try_from(self.body.len() + 8).unwrap_or(u16::MAX);
-        let mut out = Vec::with_capacity(self.body.len() + 8);
-        out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(&[0, 0]);
-        out.push(self.kind);
-        out.push(0);
-        out.extend_from_slice(&[0, 0]);
-        out.extend_from_slice(&self.body);
-        out
+    ///
+    /// # Errors
+    /// Where the body is more than the header's two-byte length counts.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.body.len().saturating_add(8));
+        header(&mut out, self.kind, self.body.len())?;
+        out.bytes(&self.body);
+        Ok(out)
     }
 
     /// Write this packet and flush.
     ///
     /// # Errors
-    /// Where the connection broke.
+    /// Where the body is more than one packet counts, or the connection
+    /// broke.
     pub fn write(&self, writer: &mut impl Write) -> Result<()> {
         writer
-            .write_all(&self.to_bytes())
+            .write_all(&self.to_bytes()?)
             .and_then(|()| writer.flush())
             .map_err(|e| classify("writing a packet", &e))
     }
@@ -76,11 +75,12 @@ impl Packet {
         let Some(head) = net::read::header::<8>(reader, "a packet header")? else {
             return Ok(None);
         };
-        let length = u16::from_be_bytes([head[0], head[1]]) as usize;
-        if !(8..=MAX_PACKET).contains(&length) {
-            return Err(protocol_error(format!("a TNS packet of {length} bytes")));
-        }
-        let mut body = vec![0u8; length - 8];
+        let length = usize::from(u16::from_be_bytes([head[0], head[1]]));
+        let carried = length
+            .checked_sub(8)
+            .filter(|_| length <= MAX_PACKET)
+            .ok_or_else(|| protocol_error(format!("a TNS packet of {length} bytes")))?;
+        let mut body = vec![0u8; carried];
         reader
             .read_exact(&mut body)
             .map_err(|e| classify("reading a packet body", &e))?;
@@ -99,12 +99,26 @@ impl Packet {
     }
 }
 
+/// Append the eight-byte header of a packet of `kind` whose body is `body`
+/// bytes long.
+///
+/// # Errors
+/// Where the body is more than the header's two-byte length counts.
+fn header(out: &mut Vec<u8>, kind: u8, body: usize) -> Result<()> {
+    let length = fitting(
+        body.saturating_add(8),
+        "a TNS packet longer than its two-byte length counts",
+    )?;
+    out.u16_be(length).u16_be(0).byte(kind).byte(0).u16_be(0);
+    Ok(())
+}
+
 /// A connect packet carrying the connect string — the service a session
 /// asks for.
 #[must_use]
 pub fn connect(connect_string: &str) -> Packet {
-    let mut body = VERSION.to_be_bytes().to_vec();
-    body.extend_from_slice(connect_string.as_bytes());
+    let mut body = Vec::with_capacity(connect_string.len().saturating_add(2));
+    body.u16_be(VERSION).bytes(connect_string.as_bytes());
     Packet {
         kind: CONNECT,
         body,
@@ -116,10 +130,14 @@ pub fn connect(connect_string: &str) -> Packet {
 /// # Errors
 /// Where the packet is not a connect, or is too short to carry a version.
 pub fn read_connect(packet: &Packet) -> Result<String> {
-    if packet.kind != CONNECT || packet.body.len() < 2 {
+    let Some((_version, connect_string)) = packet
+        .body
+        .split_first_chunk::<2>()
+        .filter(|_| packet.kind == CONNECT)
+    else {
         return Err(protocol_error("not a connect packet"));
-    }
-    Ok(String::from_utf8_lossy(&packet.body[2..]).into_owned())
+    };
+    Ok(String::from_utf8_lossy(connect_string).into_owned())
 }
 
 /// An accept packet: the version agreed.
@@ -154,9 +172,27 @@ pub fn data_eof() -> Packet {
 }
 
 fn packet_with_flag(flag: u16, payload: &[u8]) -> Packet {
-    let mut body = flag.to_be_bytes().to_vec();
-    body.extend_from_slice(payload);
+    let mut body = Vec::with_capacity(payload.len().saturating_add(2));
+    body.u16_be(flag).bytes(payload);
     Packet { kind: DATA, body }
+}
+
+/// [`data`] written onto the end of `out`, with no packet of its own: what
+/// a message cut into packets is sent as. The payload is `parts`, one after
+/// another, so a message's own prefix and body go in as they lie.
+///
+/// # Errors
+/// Where the payload is more than one packet's two-byte length counts.
+pub fn append_data(out: &mut Vec<u8>, parts: &[&[u8]]) -> Result<()> {
+    let payload = parts
+        .iter()
+        .fold(0usize, |whole, part| whole.saturating_add(part.len()));
+    header(out, DATA, payload.saturating_add(2))?;
+    out.u16_be(DATA_FLAG);
+    for part in parts {
+        out.bytes(part);
+    }
+    Ok(())
 }
 
 /// The two-task payload a data packet carries, and its data flag; the
@@ -165,11 +201,14 @@ fn packet_with_flag(flag: u16, payload: &[u8]) -> Packet {
 /// # Errors
 /// Where the packet is not a data packet or is too short for its flag.
 pub fn read_data(packet: &Packet) -> Result<(u16, &[u8])> {
-    if packet.kind != DATA || packet.body.len() < 2 {
+    let Some((flag, payload)) = packet
+        .body
+        .split_first_chunk::<2>()
+        .filter(|_| packet.kind == DATA)
+    else {
         return Err(protocol_error("not a data packet"));
-    }
-    let flag = u16::from_be_bytes([packet.body[0], packet.body[1]]);
-    Ok((flag, &packet.body[2..]))
+    };
+    Ok((u16::from_be_bytes(*flag), payload))
 }
 
 /// The refusal a refuse packet or an unexpected type is, as an error.
@@ -189,6 +228,7 @@ pub fn refused(packet: &Packet) -> TransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_connect_and_its_accept_read_back_over_a_wire() {
@@ -223,6 +263,8 @@ mod tests {
         assert!(refused(&accept()).message.contains("type 2"));
         let mut over = 9000u16.to_be_bytes().to_vec();
         over.extend_from_slice(&[0, 0, DATA, 0, 0, 0]);
-        assert!(Packet::read(&mut &over[..]).is_err(), "over the maximum");
+        assert_matches!(Packet::read(&mut &over[..]), Err(_), "over the maximum");
+        let unframed = refuse(&"x".repeat(usize::from(u16::MAX)));
+        assert_matches!(unframed.write(&mut Vec::new()), Err(_), "over two bytes");
     }
 }

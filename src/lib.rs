@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A wire parser: what a Party sends is read with checked arithmetic and
+// checked indexing (learn-rust-design.md rule 13).
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as rows. One row is one Stream: the last column of
 //! a configured query is what Xmip carries, the first column is where it
@@ -50,10 +56,11 @@
 //! `accept` is left out a row's verdict tells the database nothing: every
 //! row is read again unless the query keeps it from that.
 //!
-//! The origin URI carries what the row knew: `oracle://server/service
-//! ?row=41`. A send target is `oracle://host:1521/<service>/<table>
-//! /<column>`, `host:1521/<service>/<table>/<column>`, or
-//! `<table>/<column>` on the configured server and service.
+//! The origin URI carries what the row knew:
+//! `oracle://server/service?row=41`. A send target is
+//! `oracle://host:1521/<service>/<table>/<column>`,
+//! `host:1521/<service>/<table>/<column>`, or `<table>/<column>` on the
+//! configured server and service.
 //!
 //! **The transport is every SQL technology's**, `transport::sql`'s
 //! `SqlTransport` over this crate's [`Oracle`] wire (2026-11-13): the
@@ -84,11 +91,13 @@ use std::time::Duration;
 #[cfg(feature = "default")]
 pub use client::{Client, QueryResult, oracle_error};
 #[cfg(feature = "default")]
-pub use session::{Answer, Event, Session};
+pub use session::{Answer, Refused, Session};
 #[cfg(feature = "default")]
 use sql::{Dialect, ORACLE};
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
+#[cfg(feature = "default")]
+pub use transport::sql::Event;
 #[cfg(feature = "default")]
 use transport::sql::{Probe, Rows, SqlTransport, Wire};
 #[cfg(feature = "default")]
@@ -189,10 +198,11 @@ mod tests {
     use codec::unicode::Form;
     use std::assert_matches;
     use transport::Configured;
+    use transport::arrived::first_failed;
     use transport::error::TransportError;
     use transport::payload::{edge_payloads, sized_payloads};
     use transport::sql::{Column, DEFAULT_QUERY};
-    use transport::{Arrived, Directions, Loopback, Transport};
+    use transport::{Directions, Loopback, Transport};
     use xcore::settings::Applies;
 
     fn secs(n: u64) -> Duration {
@@ -252,7 +262,7 @@ mod tests {
     fn the_loopback_returns_the_edge_and_sized_payloads_whole() {
         let pair = OracleTransport::loopback();
         for (name, payload) in edge_payloads().into_iter().chain(sized_payloads()) {
-            assert!(pair.refuses(&payload).is_none(), "{name}");
+            assert_matches!(pair.refuses(&payload), None, "{name}");
             let arrived = pair.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
@@ -265,24 +275,6 @@ mod tests {
         assert_eq!(arrived.bytes, "it's \u{e9}".as_bytes());
         let refused = pair.send("inbox/payload", &[0xff]).expect_err("not UTF-8");
         assert!(refused.message.contains("utf-8"), "{refused}");
-    }
-
-    /// The first of `arrived` read and failed, the rest taken.
-    fn verdicts(arrived: Vec<Arrived>) -> Result<Vec<Taken>> {
-        let mut taken = Vec::new();
-        for (index, one) in arrived.into_iter().enumerate() {
-            assert!(one.defers());
-            if index > 0 {
-                taken.push(one.taken()?);
-                continue;
-            }
-            let (origin, mut body, acknowledgement) = one.into_parts();
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(&mut body, &mut bytes).expect("reading");
-            acknowledgement.acknowledge(transport::Verdict::Failed)?;
-            taken.push(Taken::new(origin, bytes));
-        }
-        Ok(taken)
     }
 
     #[test]
@@ -352,7 +344,7 @@ mod tests {
                 .with_password("secret")
                 .with_query("SELECT id, kind, RAWTOHEX(payload) FROM inbox ORDER BY id")
                 .timing_out_after(secs(2));
-            let binary = verdicts(near.receive()?)?;
+            let binary = first_failed(near.receive()?)?;
             let text = near.clone().holding(Column::Text(Form::Utf8)).receive()?;
             let refused = near.receive().map(|_| ());
             Ok::<_, TransportError>((binary, text.len(), refused))
@@ -424,11 +416,9 @@ mod tests {
             "committed, since the session is kept rather than logged off"
         );
         drop(session);
-        let wrong = accept_one(&far_end, &listener)
-            .err()
-            .expect("wrong password");
+        let wrong = accept_one(&far_end, &listener).expect_err("wrong password");
         assert!(wrong.message.contains("ORA-01017"), "{wrong}");
-        let nobody = accept_one(&far_end, &listener).err().expect("wrong user");
+        let nobody = accept_one(&far_end, &listener).expect_err("wrong user");
         assert!(nobody.message.contains("'nobody'"), "{nobody}");
         let (bad_target, refused, nobody) = sender.join().expect("thread").expect("sending");
         assert!(!bad_target.expect_err("not a column").retryable);
@@ -523,9 +513,11 @@ mod tests {
         let session = accept_one(&far_end, &listener)
             .expect("accepting")
             .answering(|sql| {
-                sql.starts_with("SELECT").then(|| Answer::Error {
-                    code: 942,
-                    message: "table or view does not exist".into(),
+                sql.starts_with("SELECT").then(|| {
+                    Answer::Error(Refused {
+                        code: 942,
+                        message: "table or view does not exist".into(),
+                    })
                 })
             });
         assert_eq!(session.serve().expect("served").len(), 1);

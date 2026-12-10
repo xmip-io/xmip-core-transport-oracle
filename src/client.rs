@@ -31,6 +31,7 @@ const BANNER: &str = "xmip-thin";
 
 /// One logged-in session, kept between statements while the listener
 /// keeps it open.
+#[derive(Debug)]
 pub struct Client {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -83,12 +84,12 @@ impl Client {
         request.string(&login.user);
         self.send(tag::SESSION_KEY_REQUEST, request)?;
         let key = self.expect(tag::SESSION_KEY)?;
-        let challenge = key
-            .cursor()
+        let mut reader = key.cursor();
+        let challenge = reader
             .counted()?
-            .try_into()
-            .map_err(|_| protocol_error("the session key was not sixteen bytes"))?;
-        let verifier = ttc::verifier(&challenge, login.password.as_bytes());
+            .as_array::<16>()
+            .ok_or_else(|| protocol_error("the session key was not sixteen bytes"))?;
+        let verifier = ttc::verifier(challenge, login.password.as_bytes());
         let mut auth = Vec::new();
         auth.string(&login.user);
         auth.counted(&verifier);
@@ -112,7 +113,8 @@ impl Client {
     /// Where the server went away, answered with an error, or answered a
     /// value that is not UTF-8.
     pub fn query(&mut self, sql: &str) -> Result<QueryResult> {
-        let mut body = Vec::new();
+        // The statement's four-byte count, then its bytes.
+        let mut body = Vec::with_capacity(sql.len().saturating_add(4));
         body.string(sql);
         self.send(tag::EXECUTE, body)?;
         let mut result = QueryResult::default();
@@ -152,6 +154,8 @@ impl Client {
     /// Where the server had already gone.
     pub fn close(mut self) -> Result<()> {
         ttc::write_message(&mut self.writer, &Message::bare(tag::LOGOFF))?;
+        // The goodbye after the logoff: a server that hung up on the logoff
+        // is gone as asked.
         tns::data_eof().write(&mut self.writer).or(Ok(()))
     }
 
@@ -168,7 +172,7 @@ impl Client {
         let message = self.next()?;
         if message.tag == tag {
             Ok(message)
-        } else if message.tag == crate::ttc::tag::ERROR {
+        } else if message.tag == tag::ERROR {
             Err(error_of(&message))
         } else {
             Err(unexpected(&message))
@@ -196,8 +200,10 @@ fn read_row(message: &Message) -> Result<Vec<Option<String>>> {
                 .value()?
                 .map(String::from_utf8)
                 .transpose()
-                .map_err(|_| {
-                    protocol_error("a row value that is not UTF-8; a RAW is read as RAWTOHEX(…)")
+                .map_err(|error| {
+                    protocol_error(format!(
+                        "a row value that is not UTF-8 ({error}); a RAW is read as RAWTOHEX(…)"
+                    ))
                 })
         })
         .collect()
@@ -207,9 +213,13 @@ fn read_row(message: &Message) -> Result<Vec<Option<String>>> {
 /// a later attempt might fare better.
 fn error_of(message: &Message) -> TransportError {
     let mut reader = message.cursor();
-    let Ok(code) = reader.integer() else {
-        return protocol_error("a malformed error message");
+    let code = match reader.integer() {
+        Ok(code) => code,
+        Err(unread) => {
+            return protocol_error(format!("a malformed error message: {}", unread.message));
+        }
     };
+    // The code is the error: text that does not read leaves it unworded.
     let text = reader.string().unwrap_or_default();
     oracle_error(code, &text)
 }

@@ -17,54 +17,32 @@ use std::time::Duration;
 
 use sql::{ORACLE, Verb};
 use transport::error::{Result, TransportError, protocol_error};
-use transport::sql::{Answering, Column, Inserted, Rows, next_insert, table};
+use transport::sql::{Answering, Column, Event, Rows, next_insert, table};
 use transport::{Login, Taken, socket};
 
 use crate::tns;
 use crate::ttc::{self, Message, Ttc, TtcWrite, tag, verifier};
 
 /// The number Oracle answers a refused login with (`ORA-01017`).
-const INVALID_CREDENTIAL: u32 = 1017;
+const LOGON_DENIED: u32 = 1017;
 /// The number it answers a statement it will not run (`ORA-00900`).
 const INVALID_STATEMENT: u32 = 900;
 /// What the far end names itself in the protocol exchange.
 pub const SERVER_BANNER: &str = "Oracle Database (xmip)";
 
-/// What the client did, as [`Session::next_event`] reports it.
+/// How a statement is answered: rows, done, or refused as Oracle refuses
+/// one.
+pub type Answer = transport::sql::Answer<Refused>;
+
+/// A statement refused: Oracle's error number, `ORA-` and five digits,
+/// and its message.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// The client ran a SELECT; here it is.
-    Selected(String),
-    /// The client inserted one value; here is the Stream.
-    Inserted(Taken),
-    /// The client ran something else; here it is.
-    Executed(String),
+pub struct Refused {
+    pub code: u32,
+    pub message: String,
 }
 
-impl Inserted for Event {
-    fn inserted(self) -> Option<Taken> {
-        match self {
-            Self::Inserted(arrived) => Some(arrived),
-            Self::Selected(_) | Self::Executed(_) => None,
-        }
-    }
-}
-
-/// How a statement is answered.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Answer {
-    Rows {
-        columns: Vec<String>,
-        rows: Vec<Vec<Option<String>>>,
-    },
-    /// Done, this many rows touched.
-    Complete(u64),
-    Error {
-        code: u32,
-        message: String,
-    },
-}
-
+/// One client's connection at the far end, logged in.
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -75,6 +53,22 @@ pub struct Session {
     columns: Vec<String>,
     rows: Rows<String>,
     answering: Option<Answering<Answer>>,
+}
+
+/// The closure that answers statements has no form to show.
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("reader", &self.reader)
+            .field("writer", &self.writer)
+            .field("peer", &self.peer)
+            .field("user", &self.user)
+            .field("service", &self.service)
+            .field("column", &self.column)
+            .field("columns", &self.columns)
+            .field("rows", &self.rows)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Session {
@@ -117,7 +111,7 @@ impl Session {
         self.service = service_name(&tns::read_connect(&connect)?);
         tns::accept().write(&mut self.writer)?;
         let protocol = self.expect(tag::PROTOCOL)?;
-        let _ = protocol.cursor().string()?;
+        let _client_banner = protocol.cursor().string()?;
         let mut answer = Vec::new();
         answer.string(SERVER_BANNER);
         self.send(tag::PROTOCOL, answer)?;
@@ -148,7 +142,7 @@ impl Session {
                 "invalid username/password for '{}'; logon denied",
                 self.user
             );
-            self.send_error(INVALID_CREDENTIAL, &message)?;
+            self.send_error(LOGON_DENIED, &message)?;
             return Err(TransportError::permanent(format!("ORA-01017: {message}")));
         }
         self.send(tag::AUTH_ACCEPTED, Vec::new())
@@ -219,8 +213,7 @@ impl Session {
                 message.tag
             )));
         }
-        let sql = message.cursor().string()?;
-        let (answer, event) = self.answer(&sql);
+        let (answer, event) = self.answer(message.cursor().string()?);
         self.write_answer(&answer)?;
         Ok(Some(event))
     }
@@ -237,33 +230,34 @@ impl Session {
         Ok(events)
     }
 
-    fn answer(&mut self, sql: &str) -> (Answer, Event) {
-        if let Some(answer) = self.answering.as_mut().and_then(|f| f(sql)) {
-            return (answer, Event::Executed(sql.to_string()));
+    /// The answer to `sql`, and what the client did, which keeps it.
+    fn answer(&mut self, sql: String) -> (Answer, Event) {
+        if let Some(answer) = self.answering.as_mut().and_then(|f| f(&sql)) {
+            return (answer, Event::Executed(sql));
         }
-        let inserted = match Verb::of_statement(sql) {
+        let inserted = match Verb::of_statement(&sql) {
             Some(Verb::Select) => {
                 let rows = Answer::Rows {
                     columns: self.columns.clone(),
                     rows: self.rows.clone(),
                 };
-                return (rows, Event::Selected(sql.to_string()));
+                return (rows, Event::Selected(sql));
             }
             // What a client that keeps its session commits with, where a
             // logoff would have committed.
             Some(Verb::Commit) => {
-                return (Answer::Complete(0), Event::Executed(sql.to_string()));
+                return (Answer::Complete(0), Event::Executed(sql));
             }
-            Some(Verb::Insert) => ORACLE.parse_insert_literal(sql),
+            Some(Verb::Insert) => ORACLE.parse_insert_literal(&sql),
             _ => None,
         };
         let Some((table, column, value)) = inserted else {
-            let refused = Answer::Error {
+            let refused = Answer::Error(Refused {
                 code: INVALID_STATEMENT,
                 message: "only SELECT, INSERT INTO t (c) VALUES (...) and COMMIT are served here"
                     .to_string(),
-            };
-            return (refused, Event::Executed(sql.to_string()));
+            });
+            return (refused, Event::Executed(sql));
         };
         let origin = format!("oracle://{}/{}/{table}/{column}", self.peer, self.service);
         let stored = self.column.stored(value);
@@ -293,7 +287,7 @@ impl Session {
                 self.send_status(rows.len() as u64)
             }
             Answer::Complete(rows) => self.send_status(*rows),
-            Answer::Error { code, message } => self.send_error(*code, message),
+            Answer::Error(Refused { code, message }) => self.send_error(*code, message),
         }
     }
 
